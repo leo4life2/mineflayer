@@ -1513,6 +1513,41 @@ for (const supportedVersion of mineflayer.testedVersions) {
       })
     })
 
+    describe('teams', () => {
+      it('reads the team color: formatting varint before 26.2, Optional<TeamColor> from 26.2', function (done) {
+        if (!version['>=']('1.21.6')) return this.skip() // payload below is the 1.21.6+ layout (nbt components, flags bitfield)
+        bot.once('teamCreated', (team) => {
+          try {
+            assert.strictEqual(team.name.toString(), 'Reds')
+            assert.strictEqual(team.color, 'red')
+            assert.strictEqual(team.prefix.toString(), '[R] ')
+            assert.strictEqual(team.displayName('player').toString(), '[R] player')
+            assert.strictEqual(team.friendlyFire, true)
+            assert.strictEqual(bot.teamMap.player, team)
+            assert.strictEqual(bot.teams.reds, team)
+            done()
+          } catch (e) { done(e) }
+        })
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          const payload = {
+            team: 'reds',
+            mode: 'add',
+            name: chatText('Reds'),
+            prefix: chatText('[R] '),
+            suffix: chatText(''),
+            nameTagVisibility: 'always',
+            collisionRule: 'always',
+            flags: { friendly_fire: true, see_friendly_invisible: false },
+            players: ['player']
+          }
+          if (version['>=']('26.2')) payload.color = 'red' // Optional<TeamColor>: named, no formatting codes
+          else payload.formatting = 12 // ChatFormatting.RED ordinal
+          client.write('teams', payload)
+        })
+      })
+    })
+
     describe('tablist', () => {
       it('handles newlines in header and footer', (done) => {
         const HEADER = 'asd\ndsa'
