@@ -6,7 +6,9 @@ const mc = require('minecraft-protocol')
 const assert = require('assert')
 const { sleep } = require('../lib/promise_utils')
 const nbt = require('prismarine-nbt')
-const { once } = require('../lib/promise_utils')
+const { once, onceWithCleanup } = require('../lib/promise_utils')
+const { EventEmitter } = require('events')
+const { getPort } = require('./common/util')
 
 for (const supportedVersion of mineflayer.testedVersions) {
   const registry = require('prismarine-registry')(supportedVersion)
@@ -52,54 +54,53 @@ for (const supportedVersion of mineflayer.testedVersions) {
     this.timeout(10 * 1000)
     let bot
     let server
-    beforeEach((done) => {
+    let PORT
+    beforeEach(async function () {
+      PORT = await getPort()
       server = mc.createServer({
         'online-mode': false,
         version: supportedVersion,
-        // 25565 - local server, 25566 - proxy server
-        port: 25567
+        port: PORT
       })
-      server.on('listening', () => {
-        bot = mineflayer.createBot({
-          username: 'player',
-          version: supportedVersion,
-          port: 25567
-        })
-        bot.test = {}
+      await once(server, 'listening')
+      bot = mineflayer.createBot({
+        username: 'player',
+        version: supportedVersion,
+        port: PORT
+      })
+      bot.test = {}
 
-        bot.test.buildChunk = () => {
-          if (bot.supportFeature('tallWorld')) {
-            return new Chunk({ minY: -64, worldHeight: 384 })
-          } else {
-            return new Chunk()
+      bot.test.buildChunk = () => {
+        if (bot.supportFeature('tallWorld')) {
+          return new Chunk({ minY: -64, worldHeight: 384 })
+        } else {
+          return new Chunk()
+        }
+      }
+
+      bot.test.generateLoginPacket = () => {
+        let loginPacket
+        if (bot.supportFeature('usesLoginPacket')) {
+          loginPacket = registry.loginPacket
+          loginPacket.entityId = 0 // Default login packet in minecraft-data 1.16.5 is 1, so set it to 0
+        } else {
+          loginPacket = {
+            entityId: 0,
+            levelType: 'fogetaboutit',
+            gameMode: 0,
+            previousGameMode: 255,
+            worldNames: ['minecraft:overworld'],
+            dimension: 0,
+            worldName: 'minecraft:overworld',
+            hashedSeed: [0, 0],
+            difficulty: 0,
+            maxPlayers: 20,
+            reducedDebugInfo: 1,
+            enableRespawnScreen: true
           }
         }
-
-        bot.test.generateLoginPacket = () => {
-          let loginPacket
-          if (bot.supportFeature('usesLoginPacket')) {
-            loginPacket = registry.loginPacket
-            loginPacket.entityId = 0 // Default login packet in minecraft-data 1.16.5 is 1, so set it to 0
-          } else {
-            loginPacket = {
-              entityId: 0,
-              levelType: 'fogetaboutit',
-              gameMode: 0,
-              previousGameMode: 255,
-              worldNames: ['minecraft:overworld'],
-              dimension: 0,
-              worldName: 'minecraft:overworld',
-              hashedSeed: [0, 0],
-              difficulty: 0,
-              maxPlayers: 20,
-              reducedDebugInfo: 1,
-              enableRespawnScreen: true
-            }
-          }
-          return loginPacket
-        }
-        done()
-      })
+        return loginPacket
+      }
     })
     afterEach((done) => {
       bot.on('end', () => {
@@ -215,9 +216,6 @@ for (const supportedVersion of mineflayer.testedVersions) {
           pitch: 14,
           headPitch: 14,
           velocity: { x: 15, y: 16, z: 17 },
-          velocityX: 16,
-          velocityY: 17,
-          velocityZ: 18,
           metadata: []
         })
         client.write('entity_effect', {
@@ -243,6 +241,64 @@ for (const supportedVersion of mineflayer.testedVersions) {
         const chunk = bot.test.buildChunk()
         chunk.setBlockType(pos, goldId)
         client.write('map_chunk', generateChunkPacket(chunk))
+      })
+    })
+
+    describe('digTime', () => {
+      it('should use eye-level water check instead of isInWater for dig speed', (done) => {
+        const blockPos = vec3(1, 65, 1)
+        const playerPos = vec3(1.5, 66, 1.5)
+        // eyeHeight is 1.62, so eye level at y=67.62 -> block at y=67
+        // A second position where eye level has water: player at y=70, eye at y=71.62 -> block y=71
+        const playerPos2 = vec3(1.5, 70, 1.5)
+        const eyeLevelBlockPos2 = vec3(1, 71, 1)
+        const dirtId = bot.registry.blocksByName.dirt.id
+        const waterId = bot.registry.blocksByName.water.id
+        const blockPos2 = vec3(1, 69, 1)
+
+        bot.on('chunkColumnLoad', () => {
+          // Set bot entity properties
+          bot.entity.eyeHeight = 1.62
+          bot.entity.onGround = true
+          bot.entity.isInWater = false
+          bot.entity.effects = {}
+          bot.game = bot.game || {}
+          bot.game.gameMode = 'survival'
+
+          // Test 1: No water at eye level -> normal dig speed
+          bot.entity.position = playerPos
+          const block1 = bot.blockAt(blockPos)
+          const digTimeNoWater = bot.digTime(block1)
+
+          // Test 2: Water at eye level -> slower dig speed
+          bot.entity.position = playerPos2
+          const block2 = bot.blockAt(blockPos2)
+          const digTimeWithWater = bot.digTime(block2)
+
+          // Digging in water should be slower (higher dig time)
+          assert(digTimeWithWater > digTimeNoWater,
+            `Dig time with water at eye level (${digTimeWithWater}) should be greater than without (${digTimeNoWater})`)
+
+          // Test 3: isInWater=true but no water block at eye level should NOT slow digging
+          // (this is the bug that was fixed - previously isInWater incorrectly affected dig speed)
+          bot.entity.position = playerPos
+          bot.entity.isInWater = true
+          const digTimeFeetInWater = bot.digTime(block1)
+          assert.strictEqual(digTimeFeetInWater, digTimeNoWater,
+            'isInWater should not affect dig time when eye level is not in water')
+
+          done()
+        })
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          const chunk = bot.test.buildChunk()
+          // Place dirt blocks to dig at two locations
+          chunk.setBlockType(blockPos, dirtId)
+          chunk.setBlockType(blockPos2, dirtId)
+          // Place water only at the second eye-level position
+          chunk.setBlockType(eyeLevelBlockPos2, waterId)
+          client.write('map_chunk', generateChunkPacket(chunk))
+        })
       })
     })
 
@@ -376,6 +432,107 @@ for (const supportedVersion of mineflayer.testedVersions) {
           })
         })
       })
+      it('no movement packets during a server transfer configuration phase', function (done) {
+        // Regression test for https://github.com/PrismarineJS/mineflayer/issues/3776
+        // While the client is in the configuration phase (Velocity/BungeeCord server
+        // transfer), sending play-state movement packets gets the bot kicked.
+        // NOTE: the mock server's client.on('packet') cannot be used here, because
+        // the server-side mock connection stays in the play state while only the
+        // bot's client transitions to configuration — outbound movement packets then
+        // fail to deserialize on the mock server and are silently dropped. Intercept
+        // the bot's own client.write() instead, which directly captures what the bot
+        // attempts to send, whatever the state.
+        if (!bot.supportFeature('hasConfigurationState')) {
+          this.skip()
+          return
+        }
+        const positionPacket = {
+          x: 1.5,
+          y: 80,
+          z: 1.5,
+          dx: 0,
+          dy: 0,
+          dz: 0,
+          pitch: 0,
+          yaw: 0,
+          flags: bot.registry.version['>=']('1.21.3') ? {} : 0,
+          teleportId: 0
+        }
+        const movementPackets = ['position', 'position_look', 'look', 'flying']
+        let phase = 'play'
+        let movementDuringConfig = 0
+        server.on('playerJoin', async (client) => {
+          const originalWrite = bot._client.write.bind(bot._client)
+          bot._client.write = (name, params) => {
+            if (phase === 'configuration' && movementPackets.includes(name)) {
+              movementDuringConfig++
+            }
+            return originalWrite(name, params)
+          }
+
+          await client.write('login', bot.test.generateLoginPacket())
+          const chunk = bot.test.buildChunk()
+          chunk.setBlockType(pos, goldId)
+          await client.write('map_chunk', generateChunkPacket(chunk))
+          await once(bot, 'chunkColumnLoad')
+          // The initial position enables physics and movement packets
+          const p1 = once(bot, 'forcedMove')
+          await client.write('position', positionPacket)
+          await p1
+
+          // Wait until the in-flight teleport response has been sent so it is
+          // not miscounted, then have the proxy pull the client back into the
+          // configuration phase.
+          await sleep(100)
+          await client.write('start_configuration', {})
+          // Confirm the client state actually flipped before observing.
+          if (bot._client.state !== 'configuration') {
+            await once(bot._client, 'state')
+          }
+          phase = 'configuration'
+          await sleep(500)
+          phase = 'play'
+
+          assert.strictEqual(movementDuringConfig, 0,
+            `physics loop sent ${movementDuringConfig} movement packet(s) during configuration phase`)
+          done()
+        })
+      })
+
+      it('accepts a configuration-phase resource pack with the real UUID bytes', function () {
+        // The accept must carry the pack's real UUID bytes; a uuid-1345 object serializes to
+        // 16 zero bytes.
+        // The mock server never reaches the configuration phase, so the plugin is driven directly.
+        if (!registry.supportFeature('resourcePackUsesUUID')) {
+          this.skip()
+          return
+        }
+        const packUuid = '8ef4746b-93b7-3c32-9dcb-b375016c114d'
+        const expectedBytes = Buffer.from(packUuid.replace(/-/g, ''), 'hex')
+        const serializer = mc.createSerializer({ state: 'configuration', isServer: false, version: supportedVersion })
+
+        const client = new EventEmitter()
+        client.state = 'configuration'
+        const writes = []
+        client.write = (name, params) => { writes.push({ name, params }) }
+        const fakeBot = new EventEmitter()
+        fakeBot._client = client
+        fakeBot.supportFeature = registry.supportFeature.bind(registry)
+        require('../lib/plugins/resource_pack')(fakeBot)
+
+        client.emit('add_resource_pack', {
+          uuid: packUuid,
+          url: 'https://example.invalid/pack.zip',
+          hash: '88b406352dc8a335b1050a4bf9577a878c812012',
+          forced: false
+        })
+
+        const accept = writes.find((w) => w.name === 'resource_pack_receive')
+        assert(accept, 'bot should answer the pack during the configuration phase')
+        const buf = serializer.createPacketBuffer({ name: accept.name, params: accept.params })
+        assert(buf.includes(expectedBytes),
+          'resource_pack_receive must carry the pack UUID bytes, not a zero UUID')
+      })
     })
 
     describe('world', () => {
@@ -490,6 +647,127 @@ for (const supportedVersion of mineflayer.testedVersions) {
           }
         })
       })
+
+      it('closeWindow follows close_window with a no-op inventory click on pre-1.17 only', (done) => {
+        server.on('playerJoin', (client) => {
+          const clicks = []
+          let closed = false
+          client.on('packet', (data, meta) => {
+            if (meta.name === 'close_window') closed = true
+            if (meta.name !== 'window_click') return
+            clicks.push(data)
+            assert.ok(closed, 'the sync click must follow close_window')
+            client.write('transaction', { windowId: data.windowId, action: data.action, accepted: true })
+          })
+          const loggedIn = once(bot, 'login')
+          client.write('login', bot.test.generateLoginPacket())
+          loggedIn
+            .then(() => bot.closeWindow(bot.inventory))
+            .then(() => sleep(100))
+            .then(() => {
+              if (bot.supportFeature('stateIdUsed')) {
+                assert.strictEqual(clicks.length, 0)
+              } else {
+                assert.strictEqual(clicks.length, 1)
+                assert.strictEqual(clicks[0].windowId, 0)
+                assert.strictEqual(clicks[0].slot, -999)
+                assert.strictEqual(clicks[0].mode, 0)
+                assert.strictEqual(clicks[0].mouseButton, 0)
+              }
+            })
+            .then(done, done)
+        })
+      })
+
+      it('dimension type lookup uses worldType over worldName on 1.19-1.20.4', function (done) {
+        // On proxy/modded servers the worldName (level name) may differ from
+        // the dimension type. For versions with dimensionDataInCodec but
+        // without segmentedRegistryCodecData (1.19-1.20.4), the bot should
+        // prefer worldType (login) / dimension (respawn) for the codec lookup.
+        if (!bot.supportFeature('dimensionDataInCodec') || bot.supportFeature('segmentedRegistryCodecData')) {
+          this.skip()
+          return
+        }
+
+        const loginPacket = bot.test.generateLoginPacket()
+        // Simulate a proxy/modded server: worldName is a custom level name
+        // but worldType is still the real dimension type
+        loginPacket.worldName = 'modded:custom_world'
+        loginPacket.worldType = 'minecraft:overworld'
+
+        server.on('playerJoin', (client) => {
+          client.write('login', loginPacket)
+          bot.once('login', () => {
+            assert.strictEqual(bot.game.dimension, 'overworld',
+              'should use worldType for dimension, not worldName')
+            assert.ok(bot.game.minY !== undefined,
+              'minY should be set from codec lookup')
+            assert.ok(bot.game.height !== undefined,
+              'height should be set from codec lookup')
+            done()
+          })
+        })
+      })
+    })
+
+    describe('rain', () => {
+      it('flips isRaining on rain level zero-crossings without start_raining', (done) => {
+        // Vanilla 26.1 can bring rain in with only rain_level_change ramps,
+        // never sending start_raining/stop_raining (observed on a quick
+        // weather flip), so level crossings alone must drive isRaining.
+        const mapped = JSON.stringify(registry.protocol.play.toClient.types.packet_game_state_change).includes('rain_level_change')
+        const reason = mapped ? 'rain_level_change' : 7
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          // Plugins inject after a deferred inject_allowed, so bot state is
+          // only readable once the bot has seen login.
+          bot.once('login', () => {
+            assert.strictEqual(bot.isRaining, false)
+            bot.once('rain', () => {
+              assert.strictEqual(bot.isRaining, true)
+              bot.once('rain', () => {
+                assert.strictEqual(bot.isRaining, false)
+                assert.strictEqual(bot.rainState, 0)
+                done()
+              })
+              client.write('game_state_change', { reason, gameMode: 0 })
+            })
+            client.write('game_state_change', { reason, gameMode: 0.01 })
+            // A second wet level must not emit again: if it did, the inner
+            // once would run with isRaining still true and fail the assert.
+            client.write('game_state_change', { reason, gameMode: 0.5 })
+          })
+        })
+      })
+    })
+
+    describe('block actions', () => {
+      it('emits chestLidMove again once an open chest has been replaced', async () => {
+        const pos = vec3(1, 65, 1)
+        const chestId = bot.registry.blocksByName.chest.id
+        const location = { x: pos.x, y: pos.y, z: pos.z }
+        const [client] = await once(server, 'playerJoin')
+        client.write('login', bot.test.generateLoginPacket())
+        const chunk = bot.test.buildChunk()
+        chunk.setBlockType(pos, chestId)
+        client.write('map_chunk', generateChunkPacket(chunk))
+        await once(bot, 'chunkColumnLoad')
+        const chestStateId = bot.blockAt(pos).stateId
+
+        const opened = onceWithCleanup(bot, 'chestLidMove', { timeout: 2000 })
+        client.write('block_action', { location, byte1: 1, byte2: 1, blockId: chestId })
+        await opened
+
+        // Breaking the chest while it is open never yields a closing block
+        // action, so the open count must not survive the block change.
+        client.write('block_change', { location, type: 0 })
+        client.write('block_change', { location, type: chestStateId })
+        const reopened = onceWithCleanup(bot, 'chestLidMove', { timeout: 2000 })
+        client.write('block_action', { location, byte1: 1, byte2: 1, blockId: chestId })
+        const [block, isOpen] = await reopened
+        assert.ok(block.position.equals(pos))
+        assert.strictEqual(isOpen, 1)
+      })
     })
 
     describe('entities', () => {
@@ -600,6 +878,86 @@ for (const supportedVersion of mineflayer.testedVersions) {
               yaw: 0,
               headPitch: 0,
               objectData: 1,
+              velocity: { x: 0, y: 0, z: 0 }
+            })
+          } else {
+            client.write('named_entity_spawn', {
+              entityId: 56,
+              playerUUID: '1-2-3-4',
+              x: 1,
+              y: 2,
+              z: 3,
+              yaw: 0,
+              pitch: 0,
+              currentItem: -1,
+              metadata: []
+            })
+          }
+        })
+      })
+
+      it('does not crash when skin texture is mojangson format', (done) => {
+        // Mojangson-style texture data (not valid JSON, but valid mojangson)
+        const mojangsonStr = '{textures:{SKIN:{url:"http://textures.minecraft.net/texture/abc123",metadata:{model:"slim"}}}}'
+        const mojangsonBase64 = Buffer.from(mojangsonStr).toString('base64')
+
+        server.on('playerJoin', (client) => {
+          bot.on('entitySpawn', (entity) => {
+            const player = bot.players[entity.username]
+            assert.ok(player, 'player should exist')
+            assert.ok(player.skinData, 'skinData should be parsed from mojangson')
+            assert.strictEqual(player.skinData.url, 'http://textures.minecraft.net/texture/abc123')
+            assert.strictEqual(player.skinData.model, 'slim')
+            assert.strictEqual(player.skinData.capeUrl, undefined)
+            done()
+          })
+
+          if (registry.supportFeature('playerInfoActionIsBitfield')) {
+            client.write('player_info', {
+              action: { add_player: true },
+              data: [{
+                uuid: '1-2-3-4',
+                player: {
+                  name: 'bot5',
+                  properties: [{
+                    name: 'textures',
+                    value: mojangsonBase64,
+                    signature: ''
+                  }]
+                },
+                gamemode: 0,
+                latency: 0
+              }]
+            })
+          } else {
+            client.write('player_info', {
+              action: 'add_player',
+              data: [{
+                uuid: '1-2-3-4',
+                name: 'bot5',
+                properties: [{
+                  name: 'textures',
+                  value: mojangsonBase64,
+                  signature: ''
+                }],
+                gamemode: 0,
+                ping: 0
+              }]
+            })
+          }
+
+          if (bot.registry.supportFeature('unifiedPlayerAndEntitySpawnPacket')) {
+            client.write('spawn_entity', {
+              entityId: 56,
+              objectUUID: '1-2-3-4',
+              type: bot.registry.entitiesByName.player.internalId,
+              x: 1,
+              y: 2,
+              z: 3,
+              pitch: 0,
+              yaw: 0,
+              headPitch: 0,
+              objectData: 1,
               velocity: { x: 0, y: 0, z: 0 },
               velocityX: 0,
               velocityY: 0,
@@ -608,6 +966,98 @@ for (const supportedVersion of mineflayer.testedVersions) {
           } else {
             client.write('named_entity_spawn', {
               entityId: 56,
+              playerUUID: '1-2-3-4',
+              x: 1,
+              y: 2,
+              z: 3,
+              yaw: 0,
+              pitch: 0,
+              currentItem: -1,
+              metadata: []
+            })
+          }
+        })
+      })
+
+      it('does not crash when skin texture is valid JSON', (done) => {
+        const validJson = JSON.stringify({
+          textures: {
+            SKIN: {
+              url: 'http://textures.minecraft.net/texture/def456',
+              metadata: { model: 'default' }
+            },
+            CAPE: {
+              url: 'http://textures.minecraft.net/texture/cape789'
+            }
+          }
+        })
+        const jsonBase64 = Buffer.from(validJson).toString('base64')
+
+        server.on('playerJoin', (client) => {
+          bot.on('entitySpawn', (entity) => {
+            const player = bot.players[entity.username]
+            assert.ok(player, 'player should exist')
+            assert.ok(player.skinData, 'skinData should be parsed from JSON')
+            assert.strictEqual(player.skinData.url, 'http://textures.minecraft.net/texture/def456')
+            assert.strictEqual(player.skinData.model, 'default')
+            assert.strictEqual(player.skinData.capeUrl, 'http://textures.minecraft.net/texture/cape789')
+            done()
+          })
+
+          if (registry.supportFeature('playerInfoActionIsBitfield')) {
+            client.write('player_info', {
+              action: { add_player: true },
+              data: [{
+                uuid: '1-2-3-4',
+                player: {
+                  name: 'bot6',
+                  properties: [{
+                    name: 'textures',
+                    value: jsonBase64,
+                    signature: ''
+                  }]
+                },
+                gamemode: 0,
+                latency: 0
+              }]
+            })
+          } else {
+            client.write('player_info', {
+              action: 'add_player',
+              data: [{
+                uuid: '1-2-3-4',
+                name: 'bot6',
+                properties: [{
+                  name: 'textures',
+                  value: jsonBase64,
+                  signature: ''
+                }],
+                gamemode: 0,
+                ping: 0
+              }]
+            })
+          }
+
+          if (bot.registry.supportFeature('unifiedPlayerAndEntitySpawnPacket')) {
+            client.write('spawn_entity', {
+              entityId: 57,
+              objectUUID: '1-2-3-4',
+              type: bot.registry.entitiesByName.player.internalId,
+              x: 1,
+              y: 2,
+              z: 3,
+              pitch: 0,
+              yaw: 0,
+              headPitch: 0,
+              objectData: 1,
+              velocity: { x: 0, y: 0, z: 0 },
+              velocityX: 0,
+              velocityY: 0,
+              velocityZ: 0
+            })
+          } else {
+            client.write('named_entity_spawn', {
+              entityId: 57,
               playerUUID: '1-2-3-4',
               x: 1,
               y: 2,
@@ -681,10 +1131,7 @@ for (const supportedVersion of mineflayer.testedVersions) {
               yaw: 0,
               headPitch: 0,
               objectData: 1,
-              velocity: { x: 0, y: 0, z: 0 },
-              velocityX: 0,
-              velocityY: 0,
-              velocityZ: 0
+              velocity: { x: 0, y: 0, z: 0 }
             })
           } else {
             client.write('named_entity_spawn', {
@@ -738,9 +1185,6 @@ for (const supportedVersion of mineflayer.testedVersions) {
             pitch: 14,
             headPitch: 14,
             velocity: { x: 15, y: 16, z: 17 },
-            velocityX: 16,
-            velocityY: 17,
-            velocityZ: 18,
             metadata: [
               { type: 0, key: bot.registry.supportFeature('mcDataHasEntityMetadata') ? 'byte' : 0, value: 0 },
               { type: 0, key: bot.registry.supportFeature('mcDataHasEntityMetadata') ? 'int' : 1, value: 1 }
@@ -786,10 +1230,7 @@ for (const supportedVersion of mineflayer.testedVersions) {
             yaw: 0,
             headPitch: 0,
             objectData: 1,
-            velocity: { x: 0, y: 0, z: 0 },
-            velocityX: 0,
-            velocityY: 0,
-            velocityZ: 0
+            velocity: { x: 0, y: 0, z: 0 }
           })
 
           const metadataPacket = {
@@ -868,9 +1309,10 @@ for (const supportedVersion of mineflayer.testedVersions) {
       })
 
       server.once('playerJoin', (client) => {
-        bot.time.timeOfDay = 18000
         const loginPacket = bot.test.generateLoginPacket()
         client.write('login', loginPacket)
+        // Set timeOfDay after login is processed so bot.time is initialized
+        bot.once('login', () => { bot.time.timeOfDay = 18000 })
 
         const chunk = bot.test.buildChunk()
 
@@ -927,13 +1369,147 @@ for (const supportedVersion of mineflayer.testedVersions) {
           pitch: 0,
           headPitch: 0,
           velocity: { x: 0, y: 0, z: 0 },
-          velocityX: 0,
-          velocityY: 0,
-          velocityZ: 0,
           metadata: []
         })
 
         client.write('map_chunk', generateChunkPacket(chunk))
+      })
+    })
+
+    describe('heldItemChanged', () => {
+      it('emits heldItemChanged when the held slot is updated via set_slot', (done) => {
+        const Item = require('prismarine-item')(supportedVersion)
+        const QUICK_BAR_SLOT = 0
+        const HOTBAR_START = 36
+        const stoneId = registry.itemsByName.stone.id
+        const stoneItem = new Item(stoneId, 1)
+        const notchItem = Item.toNotch(stoneItem)
+
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          client.write('held_item_slot', { slot: QUICK_BAR_SLOT })
+
+          // Wait for the held_item_slot to be processed, then listen for the
+          // heldItemChanged triggered by the set_slot update to the held slot
+          setTimeout(() => {
+            bot.once('heldItemChanged', (newItem) => {
+              assert.ok(newItem, 'heldItemChanged should provide the new item')
+              assert.strictEqual(newItem.type, stoneId)
+              done()
+            })
+            client.write('set_slot', {
+              windowId: 0,
+              slot: HOTBAR_START + QUICK_BAR_SLOT,
+              item: notchItem
+            })
+          }, 100)
+        })
+      })
+
+      it('emits heldItemChanged via updateSlot on the inventory', (done) => {
+        const Item = require('prismarine-item')(supportedVersion)
+        const QUICK_BAR_SLOT = 0
+        const stoneId = registry.itemsByName.stone.id
+        const stoneItem = new Item(stoneId, 1)
+
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          client.write('held_item_slot', { slot: QUICK_BAR_SLOT })
+
+          setTimeout(() => {
+            bot.once('heldItemChanged', (newItem) => {
+              assert.ok(newItem, 'heldItemChanged should provide the new item')
+              assert.strictEqual(newItem.type, stoneId)
+              done()
+            })
+            // Directly call updateSlot on the inventory to simulate
+            // the set_player_inventory code path
+            bot.inventory.updateSlot(
+              QUICK_BAR_SLOT + bot.inventory.hotbarStart,
+              stoneItem
+            )
+          }, 100)
+        })
+      })
+    })
+
+    describe('windows', () => {
+      const Item = require('prismarine-item')(supportedVersion)
+      const pWindows = require('prismarine-windows')(supportedVersion)
+      // legacy 'minecraft:chest' has a dynamic size resolved from the packet's
+      // slotCount (container slots only); the modern equivalent is fixed
+      const chestData = pWindows.windows['minecraft:generic_9x3'] ?? { type: 'minecraft:chest', slots: 63 }
+      const merchantData = pWindows.windows['minecraft:merchant'] ?? pWindows.windows['minecraft:villager']
+      const emptyItems = (n) => Array.from({ length: n }, () => Item.toNotch(null))
+      const openWindowPacket = (windowId, winData) => ({
+        windowId,
+        inventoryType: winData.type,
+        windowTitle: chatText(''),
+        slotCount: winData.slots - 36,
+        entityId: 0
+      })
+      const windowItemsPacket = (windowId, items) => ({
+        windowId,
+        stateId: 1,
+        items,
+        carriedItem: Item.toNotch(null)
+      })
+
+      it('opens a window whose early window_items reuses the id of a closed window', (done) => {
+        const emeraldId = registry.itemsByName.emerald.id
+
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+
+          bot.once('windowOpen', () => {
+            bot.closeWindow(bot.currentWindow)
+          })
+          client.on('close_window', () => {
+            bot.once('windowOpen', (window) => {
+              assert.strictEqual(window.type, merchantData.key)
+              assert.strictEqual(window.slots[0]?.type, emeraldId)
+              done()
+            })
+            // a villager window sends its contents before open_window, and
+            // reuses the chest's id when a respawn reset the server's window
+            // id counter in between
+            const items = emptyItems(merchantData.slots)
+            items[0] = Item.toNotch(new Item(emeraldId, 3))
+            client.write('window_items', windowItemsPacket(1, items))
+            client.write('open_window', openWindowPacket(1, merchantData))
+          })
+
+          client.write('open_window', openWindowPacket(1, chestData))
+          client.write('window_items', windowItemsPacket(1, emptyItems(chestData.slots)))
+        })
+      })
+
+      it('applies the player-inventory region of a trailing sync for a closed window', (done) => {
+        const stoneId = registry.itemsByName.stone.id
+        // chest slot 30 is in the window's player-inventory region and maps
+        // back to inventory slot 12
+        const chestSlot = 30
+        const invSlot = 12
+
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+
+          bot.once('windowOpen', () => {
+            bot.closeWindow(bot.currentWindow)
+          })
+          client.on('close_window', () => {
+            bot.inventory.once(`updateSlot:${invSlot}`, (oldItem, newItem) => {
+              assert.strictEqual(newItem?.type, stoneId)
+              done()
+            })
+            const items = emptyItems(chestData.slots)
+            items[chestSlot] = Item.toNotch(new Item(stoneId, 5))
+            client.write('window_items', windowItemsPacket(1, items))
+          })
+
+          client.write('open_window', openWindowPacket(1, chestData))
+          client.write('window_items', windowItemsPacket(1, emptyItems(chestData.slots)))
+        })
       })
     })
 
@@ -964,6 +1540,80 @@ for (const supportedVersion of mineflayer.testedVersions) {
             })
           })
         }
+      })
+    })
+
+    describe('activateItem rotation', () => {
+      it('should send the bot rotation in the use_item packet', function (done) {
+        // The rotation field in use_item was added in 1.21.1
+        const useItemFields = registry.protocol?.play?.toServer?.types?.packet_use_item?.[1]
+        const hasRotation = useItemFields && useItemFields.some(f => f.name === 'rotation')
+        if (!hasRotation) {
+          this.skip()
+          return
+        }
+        const { toNotchianYaw, toNotchianPitch } = require('../lib/conversions')
+        const testYaw = 1.5
+        const testPitch = -0.3
+        server.on('playerJoin', async (client) => {
+          await client.write('login', bot.test.generateLoginPacket())
+          await client.write('position', {
+            x: 0,
+            y: 66,
+            z: 0,
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            yaw: 0,
+            pitch: 0,
+            flags: bot.registry.version['>=']('1.21.3') ? {} : 0,
+            teleportId: 0
+          })
+
+          client.on('packet', (data, meta) => {
+            if (meta.name === 'use_item') {
+              const expectedYaw = toNotchianYaw(testYaw)
+              const expectedPitch = toNotchianPitch(testPitch)
+              assert.ok(data.rotation, 'use_item packet should have rotation field')
+              assert.ok(Math.abs(data.rotation.x - expectedYaw) < 0.001,
+                `Expected yaw ${expectedYaw}, got ${data.rotation.x}`)
+              assert.ok(Math.abs(data.rotation.y - expectedPitch) < 0.001,
+                `Expected pitch ${expectedPitch}, got ${data.rotation.y}`)
+              done()
+            }
+          })
+
+          await sleep(100)
+          bot.entity.yaw = testYaw
+          bot.entity.pitch = testPitch
+          bot.activateItem()
+        })
+      })
+    })
+
+    describe('onceWithCleanup', () => {
+      it('rejects instead of throwing out of emit when checkCondition throws', async () => {
+        // A condition that throws used to unwind whatever was emitting. For a
+        // client event that is the socket read path, which then stops delivering
+        // packets entirely and the bot dies on the next keepalive.
+        const emitter = new EventEmitter()
+        const boom = new Error('condition blew up')
+        const promise = onceWithCleanup(emitter, 'thing', {
+          checkCondition: () => { throw boom }
+        })
+        assert.doesNotThrow(() => emitter.emit('thing'))
+        await assert.rejects(promise, err => err === boom)
+        assert.strictEqual(emitter.listenerCount('thing'), 0)
+      })
+
+      it('rejects and removes the listener when the signal is aborted', async () => {
+        const emitter = new EventEmitter()
+        const abort = new AbortController()
+        const reason = new Error('no longer interested')
+        const promise = onceWithCleanup(emitter, 'thing', { signal: abort.signal })
+        abort.abort(reason)
+        await assert.rejects(promise, err => err === reason)
+        assert.strictEqual(emitter.listenerCount('thing'), 0)
       })
     })
   })
