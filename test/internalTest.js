@@ -9,6 +9,7 @@ const nbt = require('prismarine-nbt')
 const { once, onceWithCleanup } = require('../lib/promise_utils')
 const { EventEmitter } = require('events')
 const { getPort } = require('./common/util')
+const conv = require('../lib/conversions')
 
 for (const supportedVersion of mineflayer.testedVersions) {
   const registry = require('prismarine-registry')(supportedVersion)
@@ -1544,6 +1545,209 @@ for (const supportedVersion of mineflayer.testedVersions) {
           if (version['>=']('26.2')) payload.color = 'red' // Optional<TeamColor>: named, no formatting codes
           else payload.formatting = 12 // ChatFormatting.RED ordinal
           client.write('teams', payload)
+        })
+      })
+    })
+
+    describe('26.3 protocol (777)', () => {
+      // The fake server spawns one creeper at (10, 11, 12); every test here
+      // drives the 26.3 wire shapes through the real plugins.
+      const CREEPER = 8
+      function spawnCreeper (client) {
+        const entities = bot.registry.entitiesByName
+        client.write('spawn_entity', {
+          entityId: CREEPER,
+          objectUUID: '00112233-4455-6677-8899-aabbccddeeff',
+          type: entities.creeper.id,
+          x: 10,
+          y: 11,
+          z: 12,
+          velocity: { x: 0, y: 0, z: 0 },
+          pitch: 0,
+          yaw: 0,
+          headPitch: 0,
+          objectData: 0
+        })
+      }
+      it('block_dig status table: change_destroy_direction shifts every id after start by one from 26.3', () => {
+        const ACTION = require('../lib/player_action')(bot.registry)
+        assert.strictEqual(ACTION.START_DESTROY_BLOCK, 0)
+        if (version['>=']('26.3')) {
+          assert.deepStrictEqual(ACTION, { START_DESTROY_BLOCK: 0, CHANGE_DESTROY_DIRECTION: 1, ABORT_DESTROY_BLOCK: 2, STOP_DESTROY_BLOCK: 3, DROP_ALL_ITEMS: 4, DROP_ITEM: 5, RELEASE_USE_ITEM: 6, SWAP_ITEM_WITH_OFFHAND: 7, STAB: 8 })
+        } else {
+          assert.deepStrictEqual(ACTION, { START_DESTROY_BLOCK: 0, ABORT_DESTROY_BLOCK: 1, STOP_DESTROY_BLOCK: 2, DROP_ALL_ITEMS: 3, DROP_ITEM: 4, RELEASE_USE_ITEM: 5, SWAP_ITEM_WITH_OFFHAND: 6, STAB: 7 })
+        }
+      })
+      it('rel_entity_move VecDelta: linear delta and the sum of stepped deltas, 1/4096 units', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        const seen = []
+        bot.on('entityMoved', (entity) => {
+          if (entity.id !== CREEPER) return
+          seen.push(entity.position.clone())
+          if (seen.length === 1) {
+            assert.deepStrictEqual(seen[0], vec3(11, 11, 11.5))
+          } else if (seen.length === 2) {
+            // steps are relative to the previous step: (1, 0, 0) + (1, 1, 0)
+            assert.deepStrictEqual(seen[1], vec3(13, 12, 11.5))
+            done()
+          }
+        })
+        server.on('playerJoin', (client) => {
+          spawnCreeper(client)
+          client.write('rel_entity_move', { entityId: CREEPER, delta: { onGround: true, dX: 4096, dY: 0, dZ: -2048 } })
+          client.write('rel_entity_move', { entityId: CREEPER, delta: { onGround: false, steps: [{ ticks: 1, dX: 4096, dY: 0, dZ: 0 }, { ticks: 2, dX: 4096, dY: 4096, dZ: 0 }] } })
+        })
+      })
+      it('entity_move_look VecDelta moves and turns the entity', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        bot.on('entityMoved', (entity) => {
+          if (entity.id !== CREEPER) return
+          assert.deepStrictEqual(entity.position, vec3(10.5, 11, 12))
+          assert.strictEqual(entity.yaw, conv.fromNotchianYawByte(64))
+          assert.strictEqual(entity.pitch, conv.fromNotchianPitchByte(-32))
+          done()
+        })
+        server.on('playerJoin', (client) => {
+          spawnCreeper(client)
+          client.write('entity_move_look', { entityId: CREEPER, delta: { onGround: true, dX: 2048, dY: 0, dZ: 0 }, yaw: 64, pitch: -32 })
+        })
+      })
+      it('sync_entity_position PositionPath: the linear end, then the last stepped position; velocity untouched', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        const seen = []
+        bot.on('entityMoved', (entity) => {
+          if (entity.id !== CREEPER) return
+          seen.push(entity.position.clone())
+          if (seen.length === 1) {
+            assert.deepStrictEqual(seen[0], vec3(1, 2, 3))
+          } else if (seen.length === 2) {
+            assert.deepStrictEqual(seen[1], vec3(7, 8, 9))
+            assert.deepStrictEqual(entity.velocity, vec3(0, 0, 0))
+            assert.strictEqual(entity.onGround, true)
+            done()
+          }
+        })
+        server.on('playerJoin', (client) => {
+          spawnCreeper(client)
+          client.write('sync_entity_position', { entityId: CREEPER, position: { pathType: 'linear', path: { x: 1, y: 2, z: 3 } }, yaw: 0, pitch: 0, onGround: false })
+          client.write('sync_entity_position', { entityId: CREEPER, position: { pathType: 'stepped', path: [{ position: { x: 4, y: 5, z: 6 }, tickOffset: 1 }, { position: { x: 7, y: 8, z: 9 }, tickOffset: 3 }] }, yaw: 0, pitch: 0, onGround: true })
+        })
+      })
+      it('animation ids without the swings: 1 is a critical hit; swing_animation is the arm swing', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        let swings = 0
+        bot.on('entitySwingArm', (entity, swing) => {
+          assert.strictEqual(entity.id, CREEPER)
+          assert.deepStrictEqual(swing, { hand: 'left', type: 'whack', duration: 6 })
+          swings++
+        })
+        bot.on('entityCriticalEffect', (entity) => {
+          assert.strictEqual(entity.id, CREEPER)
+          assert.strictEqual(swings, 1)
+          done()
+        })
+        server.on('playerJoin', (client) => {
+          spawnCreeper(client)
+          client.write('swing_animation', { entityId: CREEPER, hand: 1, animation: { type: 'whack', duration: 6 } })
+          client.write('animation', { entityId: CREEPER, animation: 1 })
+        })
+      })
+      it('swingArm sends the empty punch from 26.3, arm_animation before', (done) => {
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          client.on('punch', () => {
+            assert.ok(version['>=']('26.3'), 'punch is a 26.3 packet')
+            done()
+          })
+          client.on('arm_animation', (packet) => {
+            assert.ok(!version['>=']('26.3'), 'arm_animation was removed in 26.3')
+            assert.strictEqual(packet.hand, 0)
+            done()
+          })
+          bot.swingArm('right')
+        })
+      })
+      it('deactivateItem sends release_use_item under the version\'s own status id', function (done) {
+        if (!bot.supportFeature('useItemWithOwnPacket')) return this.skip()
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          client.on('block_dig', (packet) => {
+            assert.strictEqual(packet.status, version['>=']('26.3') ? 6 : 5)
+            done()
+          })
+          bot.deactivateItem()
+        })
+      })
+      it('teleport_confirm echoes the accepted x/y/z/yaw/pitch from 26.3', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        server.on('playerJoin', async (client) => {
+          await client.write('login', bot.test.generateLoginPacket())
+          client.on('teleport_confirm', (packet) => {
+            assert.strictEqual(packet.teleportId, 7)
+            assert.strictEqual(packet.x, 1.5)
+            assert.strictEqual(packet.y, 80)
+            assert.strictEqual(packet.z, -2.5)
+            assert.strictEqual(packet.yaw, 90)
+            assert.strictEqual(packet.pitch, -10)
+            done()
+          })
+          client.write('position', { x: 1.5, y: 80, z: -2.5, dx: 0, dy: 0, dz: 0, yaw: 90, pitch: -10, teleportId: 7, flags: {} })
+        })
+      })
+      it('every client tick and every forced-move answer ends with tick_end from 26.3 (one position packet per client tick)', async function () {
+        if (!version['>=']('1.21.3')) return this.skip() // tick_end exists from 1.21.2; the position packet shape below is 1.21.3+
+        const seen = []
+        server.on('playerJoin', async (client) => {
+          client.on('packet', (data, meta) => {
+            if (['position', 'position_look', 'look', 'flying', 'tick_end', 'teleport_confirm'].includes(meta.name)) seen.push(meta.name)
+          })
+          await client.write('login', bot.test.generateLoginPacket())
+          await client.write('map_chunk', generateChunkPacket(bot.test.buildChunk()))
+          await once(bot, 'chunkColumnLoad')
+          client.write('position', { x: 1.5, y: 80, z: 1.5, dx: 0, dy: 0, dz: 0, yaw: 90, pitch: -10, teleportId: 3, flags: {} }) // inside the loaded chunk 0,0
+        })
+        await once(bot, 'forcedMove')
+        await sleep(1200) // > 20 physics ticks, past the once-a-second position resend
+        const positions = seen.map((n, i) => [n, i]).filter(([n]) => n === 'position' || n === 'position_look')
+        assert.ok(positions.length >= 2, `expected the forced-move answer and the periodic resend, saw ${seen.join(',')}`)
+        if (version['>=']('26.3')) {
+          for (let k = 1; k < positions.length; k++) {
+            const between = seen.slice(positions[k - 1][1] + 1, positions[k][1])
+            assert.ok(between.includes('tick_end'), `no tick_end between ${positions[k - 1][0]}#${positions[k - 1][1]} and ${positions[k][0]}#${positions[k][1]}: ${seen.join(',')}`)
+          }
+          assert.ok(seen.filter((n) => n === 'tick_end').length >= 15, `tick_end every client tick: ${seen.join(',')}`)
+        } else {
+          assert.ok(!seen.includes('tick_end'), `tick_end must not be sent before 26.3: ${seen.join(',')}`)
+        }
+      })
+      it('world_particles: three velocity offsets and the randomization type', function (done) {
+        if (!version['>=']('26.3')) return this.skip()
+        bot.on('particle', (particle) => {
+          assert.strictEqual(particle.name, 'flame')
+          assert.deepStrictEqual(particle.position, vec3(1, 2, 3))
+          assert.strictEqual(particle.count, 6)
+          assert.strictEqual(particle.movementSpeed, 0.5)
+          assert.deepStrictEqual(particle.velocityOffset, vec3(0.5, 0.5, 0.5))
+          assert.strictEqual(particle.randomization, 'alternative')
+          done()
+        })
+        server.on('playerJoin', (client) => {
+          client.write('world_particles', {
+            particle: { type: 'flame' },
+            longDistance: false,
+            alwaysShow: false,
+            x: 1,
+            y: 2,
+            z: 3,
+            offsetX: 0,
+            offsetY: 0,
+            offsetZ: 0,
+            velocityOffsetX: 0.5,
+            velocityOffsetY: 0.5,
+            velocityOffsetZ: 0.5,
+            amount: 6,
+            randomization: 'alternative'
+          })
         })
       })
     })
