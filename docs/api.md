@@ -2044,6 +2044,8 @@ Play an arm swing animation.
  * `hand` can take `left` or `right` which is the arm that is animated. Default: `right`
  * `showHand` is a boolean whether to add the hand to the packet, Default: `true`
 
+From 26.3 the swing packet is the empty `punch`: the server always swings the main hand with the held item's own animation, so `hand` and `showHand` cannot reach the wire there.
+
 #### bot.mount(entity)
 
 Mount a vehicle. To get back out, use `bot.dismount`.
