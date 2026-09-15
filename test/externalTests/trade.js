@@ -22,7 +22,12 @@ module.exports = () => async (bot) => {
   // One stack per deposit, in the order the trades consume them: transfer takes
   // the first matching stack, so every deposit is a single pick-up and place
   // instead of splitting a bigger stack one right click at a time.
-  const emeraldPrice1 = testFluctuations ? 4 : 2
+  // Trade #1's real price under the summon NBT above: count + floor(count *
+  // demand * priceMultiplier) + specialPrice. 26.3 Villager.updateSpecialPrices
+  // starts with resetSpecialPrices(), so the summoned specialPrice is wiped when
+  // the trading screen opens (the offer on the wire reads specialPrice 0).
+  const specialPrice1 = bot.registry.version['>=']('26.3') ? 0 : -4
+  const emeraldPrice1 = testFluctuations ? 2 + Math.floor(2 * 60 * 0.05) + specialPrice1 : 2
   const emeraldStacks = [emeraldPrice1, 2, 1, 36].flatMap(price => Array(trades).fill(price))
   const bookStacks = Array(trades).fill(1)
   let shouldHaveEmeralds = emeraldStacks.reduce((a, b) => a + b, 0)
@@ -61,8 +66,13 @@ module.exports = () => async (bot) => {
     assert.strictEqual(output.name, 'pumpkin_pie')
     assert.strictEqual(output.count, 2)
 
+    // The server charges the offer's real price (count + demand adjustment +
+    // special price) and reports it on the wire; 26.3 resets the summoned
+    // specialPrice when the trading screen opens, so read the price from the
+    // offer instead of restating the NBT above.
+    assert.strictEqual(trade.realPrice, emeraldPrice1)
     await bot.trade(villager, 0, trades)
-    shouldHaveEmeralds -= testFluctuations ? (2 * 2 * trades) : (2 * trades)
+    shouldHaveEmeralds -= trade.realPrice * trades
     assert.strictEqual(bot.currentWindow.count(bot.registry.itemsByName.emerald.id), shouldHaveEmeralds)
     assert.strictEqual(bot.currentWindow.count(bot.registry.itemsByName.pumpkin_pie.id), 2 * trades)
   }
