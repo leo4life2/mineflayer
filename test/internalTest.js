@@ -1270,6 +1270,29 @@ for (const supportedVersion of mineflayer.testedVersions) {
       })
     })
 
+    it('bed predicate is the registry data shape (part head/foot + occupied), never a name list', async () => {
+      const { bedBlockNames, hasBedStateShape } = require('../lib/plugins/bed')
+      if (typeof bot.isABed !== 'function') await onceWithCleanup(bot, 'inject_allowed') // plugins inject on the deferred inject_allowed
+      const colourBeds = ['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black'].map(c => c + '_bed')
+      const admitted = [...bedBlockNames(bot.registry)].sort()
+      let expected
+      if (bot.supportFeature('blockStateId', version.majorVersion)) {
+        // every flattened version: the sixteen colour beds, plus straw_bed where the registry declares one (26.3+)
+        expected = colourBeds.concat(bot.registry.blocksByName.straw_bed ? ['straw_bed'] : []).sort()
+      } else {
+        expected = ['bed'] // the metadata era: one bed block, its shape read from the legacy id:meta table
+      }
+      assert.deepStrictEqual(admitted, expected)
+      // the admitted blocks and only they carry the shape; a name that merely contains "bed" is refused
+      for (const block of bot.registry.blocksArray) {
+        const byShape = bot.supportFeature('blockStateId', version.majorVersion) ? hasBedStateShape(block.states) : admitted.includes(block.name)
+        assert.strictEqual(bot.isABed(block), byShape, `${block.name}: predicate ${bot.isABed(block)} vs shape ${byShape}`)
+      }
+      assert.strictEqual(bot.isABed(bot.registry.blocksByName.bedrock), false)
+      assert.strictEqual(bot.isABed({ name: 'straw_bed' }), Boolean(bot.registry.blocksByName.straw_bed))
+      assert.strictEqual(bot.isABed(null), false)
+    })
+
     it('bed', (done) => {
       const blocks = bot.registry.blocksByName
       const entities = bot.registry.entitiesByName
