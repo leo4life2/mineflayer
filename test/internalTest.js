@@ -539,6 +539,47 @@ for (const supportedVersion of mineflayer.testedVersions) {
     describe('world', () => {
       const pos = vec3(1, 65, 1)
       const goldId = 41
+      // HF132: the block-entity shape law - an nbt-compound entry without int
+      // x/y/z (a modded tile's empty update tag) is skipped and counted; the
+      // column and its shaped tiles load; ONE warn per column; no bot error.
+      // The nbt-compound shape rides map_chunk from 1.9 up to 1.17 (1.18+
+      // entries carry their ints in a bitfield, so the wire cannot omit them).
+      it('a block entity without coordinates is skipped and counted, the column and its other tiles load', function (done) {
+        if (!registry.version['>=']('1.9') || registry.version['>=']('1.18')) return this.skip()
+        const tile = (x, y, z) => ({ type: 'compound', name: '', value: { id: { type: 'string', value: 'minecraft:chest' }, x: { type: 'int', value: x }, y: { type: 'int', value: y }, z: { type: 'int', value: z } } })
+        const warns = []
+        const prevWarn = console.warn
+        console.warn = (...a) => { warns.push(a.join(' ')) }
+        let settled = false
+        const finish = (err) => { if (settled) return; settled = true; console.warn = prevWarn; done(err) }
+        bot.once('error', finish)
+        bot.on('chunkColumnLoad', () => {
+          setImmediate(() => {
+            try {
+              const column = bot.world.getColumn(0, 0)
+              assert.ok(column, 'the column loaded')
+              assert.strictEqual(column.getBlockEntity(vec3(3, 65, 4))?.value?.id?.value, 'minecraft:chest', 'the shaped tile is set')
+              const skips = warns.filter((w) => /^Skipped \d+ block entit/.test(w))
+              assert.strictEqual(skips.length, 1, `one warn per column (saw ${JSON.stringify(warns)})`)
+              assert.ok(/^Skipped 2 block entities/.test(skips[0]), skips[0])
+              assert.ok(/chunk 0,0/.test(skips[0]), skips[0])
+              finish()
+            } catch (e) { finish(e) }
+          })
+        })
+        server.on('playerJoin', (client) => {
+          client.write('login', bot.test.generateLoginPacket())
+          const chunk = bot.test.buildChunk()
+          chunk.setBlockType(pos, goldId)
+          const packet = generateChunkPacket(chunk)
+          packet.blockEntities = [
+            { type: 'compound', name: '', value: {} },
+            { type: 'compound', name: '', value: { id: { type: 'string', value: 'minecraft:furnace' }, x: { type: 'int', value: 1 } } },
+            tile(3, 65, 4)
+          ]
+          client.write('map_chunk', packet)
+        })
+      })
       it('switchWorld respawn', (done) => {
         const loginPacket = bot.test.generateLoginPacket()
         let respawnPacket
