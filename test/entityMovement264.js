@@ -6,7 +6,13 @@ const { createDeserializer } = require('minecraft-protocol/src/transforms/serial
 const inject = require('../lib/plugins/entities')
 const conv = require('../lib/conversions')
 
-function fixture (version = '26.4') {
+function testRelease (name, run) {
+  for (const version of ['26.4', '26.4.1']) {
+    test(version + ' ' + name, { timeout: 6000 }, () => run(version))
+  }
+}
+
+function fixture (version) {
   const registry = require('prismarine-registry')(version)
   const bot = Object.assign(new EventEmitter(), { version, registry, supportFeature: registry.supportFeature, _client: new EventEmitter() })
   inject(bot)
@@ -23,10 +29,10 @@ function near (actual, expected) {
   assert.ok(Math.abs(actual - expected) < 1e-8, `expected ${actual} to equal ${expected}`)
 }
 
-test('26.4 teleport resolves position, degree angles and rotated velocity before announcing movement', () => {
-  const { bot, entity } = fixture()
+testRelease('teleport resolves position, degree angles and rotated velocity before announcing movement', version => {
+  const { bot, entity } = fixture(version)
   const bytes = Buffer.from('8101114000000000000000400800000000000040100000000000003fe0000000000000bff0000000000000400000000000000042b4000042c80000000001b501', 'hex')
-  const { data, metadata } = createDeserializer({ state: 'play', version: '26.4' }).parsePacketBuffer(bytes)
+  const { data, metadata } = createDeserializer({ state: 'play', version }).parsePacketBuffer(bytes)
   assert.equal(metadata.size, bytes.length)
   assert.equal(data.name, 'entity_teleport')
   let moved = 0
@@ -45,8 +51,8 @@ test('26.4 teleport resolves position, degree angles and rotated velocity before
   assert.equal(moved, 1)
 })
 
-test('26.4 relative rotation and vertical velocity use the previous entity state', () => {
-  const { bot, entity } = fixture()
+testRelease('relative rotation and vertical velocity use the previous entity state', version => {
+  const { bot, entity } = fixture(version)
   entity.yaw = conv.fromNotchianYaw(75)
   entity.pitch = conv.fromNotchianPitch(-20)
   bot._client.emit('entity_teleport', {
@@ -78,8 +84,8 @@ test('26.3 teleport keeps its absolute position, byte angles and previous veloci
   near(conv.toNotchianPitch(entity.pitch), 45)
 })
 
-test('26.4 additive motion pushes only the addressed live entity once', () => {
-  const { bot, entity } = fixture()
+testRelease('additive motion pushes only the addressed live entity once', version => {
+  const { bot, entity } = fixture(version)
   const impulse = { x: -0.25, y: 0.5, z: 1 }
   bot._client.emit('add_entity_motion', { entityId: 18, velocity: impulse })
   assert.equal(bot.entities[18], undefined)
@@ -91,8 +97,8 @@ test('26.4 additive motion pushes only the addressed live entity once', () => {
 })
 
 for (const name of ['rel_entity_move', 'entity_move_look']) {
-  test('26.4 ' + name + ' applies stepped and linear endpoints and the latest ground flag', () => {
-    const { bot, entity } = fixture()
+  testRelease(name + ' applies stepped and linear endpoints and the latest ground flag', version => {
+    const { bot, entity } = fixture(version)
     for (const startImmediately of [false, true]) {
       entity.position.set(10, 20, 30)
       bot._client.emit(name, {
@@ -118,8 +124,8 @@ for (const name of ['rel_entity_move', 'entity_move_look']) {
   })
 }
 
-test('26.4 position sync carries independent head rotation and ground state at the endpoint', () => {
-  const { bot, entity } = fixture()
+testRelease('position sync carries independent head rotation and ground state at the endpoint', version => {
+  const { bot, entity } = fixture(version)
   const end = new Vec3(10.5, -1, 31)
   for (const startImmediately of [false, true]) {
     entity.onGround = false
@@ -140,8 +146,8 @@ test('26.4 position sync carries independent head rotation and ground state at t
   }
 })
 
-test('26.4 rotates velocity using the game sine table between cardinal angles', () => {
-  const { bot, entity } = fixture()
+testRelease('rotates velocity using the game sine table between cardinal angles', version => {
+  const { bot, entity } = fixture(version)
   entity.velocity.set(0, 0, 1)
   bot._client.emit('entity_teleport', {
     entityId: 17, x: 0, y: 0, z: 0, dx: 0, dy: 0, dz: 0, yaw: 30, pitch: 0, flags: { yawDelta: true, dx: true, dz: true }, onGround: true
@@ -150,8 +156,8 @@ test('26.4 rotates velocity using the game sine table between cardinal angles', 
   assert.equal(entity.velocity.z, 0.866041362285614)
 })
 
-test('26.4 relative steps round only changed coordinates, even when their sum is zero', () => {
-  const { bot, entity } = fixture()
+testRelease('relative steps round only changed coordinates, even when their sum is zero', version => {
+  const { bot, entity } = fixture(version)
   entity.position.set(0.1, -0.1, 1.1)
   bot._client.emit('rel_entity_move', {
     entityId: 17,

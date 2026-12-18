@@ -16,11 +16,17 @@ function tableWindow () {
   }
 }
 
-function fixture () {
+function testRelease (name, run) {
+  for (const version of ['26.4', '26.4.1']) {
+    test(version + ' ' + name, { timeout: 6000 }, () => run(version))
+  }
+}
+
+function fixture (version) {
   const calls = { open: [], close: [], click: [], take: [] }
   const bot = Object.assign(new EventEmitter(), {
-    version: '26.4',
-    registry: require('prismarine-registry')('26.4'),
+    version,
+    registry: require('prismarine-registry')(version),
     activateBlock (table) { calls.open.push(table) },
     closeWindow (window) {
       assert.equal(window, this.currentWindow)
@@ -39,8 +45,8 @@ function fixture () {
   return { bot, calls, open }
 }
 
-test('cancel during table open closes exactly the returned table without clicking', async () => {
-  const { bot, calls, open } = fixture()
+testRelease('cancel during table open closes exactly the returned table without clicking', async version => {
+  const { bot, calls, open } = fixture(version)
   const result = bot.craft(recipe, 1, {})
   bot.cancelCraft()
   const window = tableWindow()
@@ -51,8 +57,8 @@ test('cancel during table open closes exactly the returned table without clickin
   assert.equal(calls.click.length, 0)
 })
 
-test('cancelled cleanup leaves a replacement object with the same window id open', async () => {
-  const { bot, calls, open } = fixture()
+testRelease('cancelled cleanup leaves a replacement object with the same window id open', async version => {
+  const { bot, calls, open } = fixture(version)
   const result = bot.craft(recipe, 1, {})
   bot.cancelCraft()
   open(tableWindow())
@@ -64,8 +70,8 @@ test('cancelled cleanup leaves a replacement object with the same window id open
   assert.equal(calls.click.length, 0)
 })
 
-test('a replacement craft receives its own table response and completes on that window', async () => {
-  const { bot, calls, open } = fixture()
+testRelease('a replacement craft receives its own table response and completes on that window', async version => {
+  const { bot, calls, open } = fixture(version)
   const first = { x: 1 }
   const next = { x: 2 }
   const failed = assert.rejects(bot.craft(recipe, 1, first), /craft cancelled/)
@@ -88,8 +94,8 @@ test('a replacement craft receives its own table response and completes on that 
   assert.equal(calls.take[0], nextWindow)
 })
 
-test('cancelled table open leaves an unrelated chest alone', async () => {
-  const { bot, calls, open } = fixture()
+testRelease('cancelled table open leaves an unrelated chest alone', async version => {
+  const { bot, calls, open } = fixture(version)
   const result = assert.rejects(bot.craft(recipe, 1, {}), /craft cancelled/)
   bot.cancelCraft()
   const chest = { id: 7, type: 'minecraft:generic_9x3' }
@@ -103,8 +109,8 @@ test('cancelled table open leaves an unrelated chest alone', async () => {
 })
 
 for (const event of ['death', 'respawn', 'end']) {
-  test('a table reply after ' + event + ' cannot close a new window', async () => {
-    const { bot, calls, open } = fixture()
+  testRelease('a table reply after ' + event + ' cannot close a new window', async version => {
+    const { bot, calls, open } = fixture(version)
     const old = assert.rejects(bot.craft(recipe, 1, {}), /craft cancelled/)
     bot.cancelCraft()
     const queued = assert.rejects(bot.craft(recipe, 1, {}), /craft cancelled/)
